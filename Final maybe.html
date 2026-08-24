@@ -1,0 +1,1062 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Coursework Planner</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+  body { margin:0; }
+  .font-display { font-family:'Fraunces',serif; }
+  .font-mono { font-family:'IBM Plex Mono',monospace; }
+  ::-webkit-scrollbar { width:8px; height:8px; }
+  ::-webkit-scrollbar-thumb { background:#D8D3C7; border-radius:8px; }
+  input,select,textarea { outline:none; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+
+const { useState, useEffect, useMemo } = React;
+
+/* ---------- local storage shim (mirrors the Claude window.storage API) ---------- */
+const storage = {
+  async get(key) {
+    const v = localStorage.getItem("coursework:" + key);
+    return v == null ? null : { key, value: v, shared: false };
+  },
+  async set(key, value) {
+    localStorage.setItem("coursework:" + key, value);
+    return { key, value, shared: false };
+  },
+  async delete(key) {
+    localStorage.removeItem("coursework:" + key);
+    return { key, deleted: true, shared: false };
+  },
+};
+
+/* ---------- lightweight icon shims (no external icon library needed) ---------- */
+function makeIcon(glyph) {
+  return function IconComp({ size = 16, color, style = {}, className = "" }) {
+    return React.createElement(
+      "span",
+      { className, style: { fontSize: size, lineHeight: 1, color: color || "currentColor", display: "inline-block", ...style } },
+      glyph
+    );
+  };
+}
+const ChevronLeft = makeIcon("‹");
+const ChevronRight = makeIcon("›");
+const Plus = makeIcon("+");
+const X = makeIcon("×");
+const Trash2 = makeIcon("🗑");
+const Pencil = makeIcon("✎");
+const CalendarDays = makeIcon("📅");
+const Layers = makeIcon("📚");
+const Download = makeIcon("⬇");
+const BookOpen = makeIcon("📖");
+const StickyNote = makeIcon("📝");
+const CalendarRange = makeIcon("🗓");
+const Clock3 = makeIcon("🕒");
+
+
+/* ---------- design tokens ---------- */
+const C = {
+  paper: "#EEEAE2",
+  surface: "#FFFFFF",
+  ink: "#22262B",
+  inkSoft: "#6B7280",
+  line: "#D8D3C7",
+  lineSoft: "#E6E2D6",
+  primary: "#35507A",
+  warm: "#B5542A",
+};
+const CLASS_COLORS = ["#35507A", "#B5542A", "#55724F", "#6C4675", "#B98A2D", "#2F6F72", "#A14B5C", "#52606D"];
+const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const DAY_LETTERS = ["S", "M", "T", "W", "T", "F", "S"];
+const ICS_DAY = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+const CATEGORIES = ["Homework", "Practice", "Quiz", "Exam", "Project", "Participation", "Content Knowledge", "Other"];
+
+/* ---------- date helpers ---------- */
+const pad = (n) => String(n).padStart(2, "0");
+const toKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fromKey = (k) => {
+  const [y, m, d] = k.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
+const fmtLong = (d) => d.toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" });
+const fmtShort = (d) => d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+const monthMatrix = (year, month) => {
+  const first = new Date(year, month, 1);
+  const startOffset = first.getDay();
+  const start = new Date(year, month, 1 - startOffset);
+  const weeks = [];
+  let cur = new Date(start);
+  for (let w = 0; w < 6; w++) {
+    const row = [];
+    for (let d = 0; d < 7; d++) {
+      row.push(new Date(cur));
+      cur.setDate(cur.getDate() + 1);
+    }
+    weeks.push(row);
+  }
+  return weeks;
+};
+const uid = () => Math.random().toString(36).slice(2, 10);
+const startOfWeek = (d) => {
+  const nd = new Date(d);
+  nd.setDate(nd.getDate() - nd.getDay());
+  nd.setHours(0, 0, 0, 0);
+  return nd;
+};
+
+/* ---------- ICS export ---------- */
+function buildICS(classes, assignments) {
+  const now = new Date();
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}T${pad(now.getHours())}${pad(now.getMinutes())}00Z`;
+  let lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Coursework Planner//EN", "CALSCALE:GREGORIAN"];
+
+  classes.forEach((c) => {
+    if (!c.time || c.days.length === 0) return;
+    const [h, m] = c.time.split(":").map(Number);
+    // find next date matching first selected day
+    const firstDay = c.days[0];
+    let d = new Date();
+    while (d.getDay() !== firstDay) d.setDate(d.getDate() + 1);
+    d.setHours(h, m, 0, 0);
+    const dtStart = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(h)}${pad(m)}00`;
+    const byday = c.days.map((dd) => ICS_DAY[dd]).join(",");
+    lines.push(
+      "BEGIN:VEVENT",
+      `UID:${c.id}@coursework-planner`,
+      `DTSTAMP:${stamp}`,
+      `DTSTART:${dtStart}`,
+      `DURATION:PT50M`,
+      `RRULE:FREQ=WEEKLY;BYDAY=${byday}`,
+      `SUMMARY:${c.name}${c.room ? " (" + c.room + ")" : ""}`,
+      "END:VEVENT"
+    );
+  });
+
+  Object.entries(assignments).forEach(([classId, list]) => {
+    const cls = classes.find((c) => c.id === classId);
+    (list || []).forEach((a) => {
+      if (!a.dueDate) return;
+      const dk = a.dueDate.replace(/-/g, "");
+      lines.push(
+        "BEGIN:VEVENT",
+        `UID:${a.id}@coursework-planner`,
+        `DTSTAMP:${stamp}`,
+        `DTSTART;VALUE=DATE:${dk}`,
+        `SUMMARY:${cls ? cls.name + ": " : ""}${a.title}${a.weight ? " (" + a.weight + "%)" : ""}`,
+        `DESCRIPTION:${(a.description || "").replace(/\n/g, "\\n")}`,
+        "END:VEVENT"
+      );
+    });
+  });
+
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n");
+}
+function downloadICS(text) {
+  const blob = new Blob([text], { type: "text/calendar" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "coursework-schedule.ics";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/* ---------- main app ---------- */
+function App() {
+  const [data, setData] = useState({ classes: [], notes: {}, assignments: {} });
+  const [loaded, setLoaded] = useState(false);
+  const [page, setPage] = useState("calendar");
+  const [activeClassId, setActiveClassId] = useState(null);
+  const [classTab, setClassTab] = useState("assignments");
+  const today = new Date();
+  const [cursor, setCursor] = useState(new Date(today.getFullYear(), today.getMonth(), 1));
+  const [weekStart, setWeekStart] = useState(startOfWeek(today));
+  const [noteModal, setNoteModal] = useState(null);
+  const [classModal, setClassModal] = useState(null);
+  const [assignmentModal, setAssignmentModal] = useState(null);
+  const [confirmDelete, setConfirmDelete] = useState(null);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await storage.get("planner-data");
+        if (res && res.value) setData(JSON.parse(res.value));
+      } catch (e) {
+        /* no saved data yet */
+      }
+      setLoaded(true);
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!loaded) return;
+    (async () => {
+      try {
+        await storage.set("planner-data", JSON.stringify(data));
+      } catch (e) {
+        console.error("Save failed", e);
+      }
+    })();
+  }, [data, loaded]);
+
+  const classesById = useMemo(() => Object.fromEntries(data.classes.map((c) => [c.id, c])), [data.classes]);
+
+  /* ---- CRUD ---- */
+  const saveClass = (cls) => {
+    setData((d) => {
+      const exists = d.classes.some((c) => c.id === cls.id);
+      return { ...d, classes: exists ? d.classes.map((c) => (c.id === cls.id ? cls : c)) : [...d.classes, cls] };
+    });
+    setClassModal(null);
+  };
+  const deleteClass = (id) => {
+    setData((d) => {
+      const assignments = { ...d.assignments };
+      delete assignments[id];
+      const notes = Object.fromEntries(Object.entries(d.notes).filter(([k]) => !k.startsWith(id + "__")));
+      return { ...d, classes: d.classes.filter((c) => c.id !== id), assignments, notes };
+    });
+    setConfirmDelete(null);
+    setPage("classes");
+  };
+  const saveNote = (classId, dateKey, note) => {
+    setData((d) => ({ ...d, notes: { ...d.notes, [`${classId}__${dateKey}`]: note } }));
+    setNoteModal(null);
+  };
+  const deleteNote = (classId, dateKey) => {
+    setData((d) => {
+      const notes = { ...d.notes };
+      delete notes[`${classId}__${dateKey}`];
+      return { ...d, notes };
+    });
+    setNoteModal(null);
+  };
+  const saveAssignment = (classId, assignment) => {
+    setData((d) => {
+      const list = d.assignments[classId] || [];
+      const exists = list.some((a) => a.id === assignment.id);
+      const next = exists ? list.map((a) => (a.id === assignment.id ? assignment : a)) : [...list, assignment];
+      return { ...d, assignments: { ...d.assignments, [classId]: next } };
+    });
+    setAssignmentModal(null);
+  };
+  const deleteAssignment = (classId, id) => {
+    setData((d) => ({ ...d, assignments: { ...d.assignments, [classId]: (d.assignments[classId] || []).filter((a) => a.id !== id) } }));
+    setAssignmentModal(null);
+  };
+
+  const assignmentsDue = (dateKey) => {
+    const out = [];
+    Object.entries(data.assignments).forEach(([classId, list]) => {
+      (list || []).forEach((a) => {
+        if (a.dueDate === dateKey) out.push({ ...a, classId });
+      });
+    });
+    return out;
+  };
+
+  return (
+    <div className="min-h-screen w-full" style={{ background: C.paper, color: C.ink, fontFamily: "'Inter',sans-serif" }}>
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap');
+        .font-display { font-family:'Fraunces',serif; }
+        .font-mono { font-family:'IBM Plex Mono',monospace; }
+        ::-webkit-scrollbar { width:8px; height:8px; }
+        ::-webkit-scrollbar-thumb { background:${C.line}; border-radius:8px; }
+        input,select,textarea { outline:none; }
+        input:focus,select:focus,textarea:focus { box-shadow:0 0 0 2px ${C.primary}33; border-color:${C.primary}; }
+      `}</style>
+
+      {/* header */}
+      <header className="sticky top-0 z-20 border-b" style={{ borderColor: C.line, background: C.paper + "F2", backdropFilter: "blur(6px)" }}>
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded flex items-center justify-center" style={{ background: C.primary }}>
+              <BookOpen size={16} color="#fff" />
+            </div>
+            <span className="font-display text-lg font-semibold tracking-tight">Coursework</span>
+          </div>
+          <nav className="flex items-center gap-1 rounded-lg p-1" style={{ background: "#00000008" }}>
+            <button
+              onClick={() => setPage("calendar")}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition"
+              style={{ background: page === "calendar" ? C.surface : "transparent", color: page === "calendar" ? C.ink : C.inkSoft, boxShadow: page === "calendar" ? "0 1px 2px #0000001a" : "none" }}
+            >
+              <CalendarDays size={15} /> Calendar
+            </button>
+            <button
+              onClick={() => setPage("week")}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition"
+              style={{ background: page === "week" ? C.surface : "transparent", color: page === "week" ? C.ink : C.inkSoft, boxShadow: page === "week" ? "0 1px 2px #0000001a" : "none" }}
+            >
+              <CalendarRange size={15} /> Week
+            </button>
+            <button
+              onClick={() => setPage("classes")}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition"
+              style={{ background: page === "classes" || page === "classDetail" ? C.surface : "transparent", color: page === "classes" || page === "classDetail" ? C.ink : C.inkSoft, boxShadow: page === "classes" || page === "classDetail" ? "0 1px 2px #0000001a" : "none" }}
+            >
+              <Layers size={15} /> Classes
+            </button>
+          </nav>
+          <button
+            onClick={() => downloadICS(buildICS(data.classes, data.assignments))}
+            className="hidden sm:flex items-center gap-1.5 text-sm font-medium px-3 py-1.5 rounded-md border"
+            style={{ borderColor: C.line, color: C.ink }}
+            title="Export schedule + due dates as .ics to import into Google Calendar"
+          >
+            <Download size={14} /> Export .ics
+          </button>
+        </div>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
+        {(page === "calendar" || page === "week") && (
+          <div className="flex flex-col lg:flex-row gap-5 items-start">
+            <div className="flex-1 min-w-0 w-full">
+              {page === "calendar" && (
+                <CalendarPage
+                  cursor={cursor}
+                  setCursor={setCursor}
+                  classes={data.classes}
+                  classesById={classesById}
+                  notes={data.notes}
+                  assignmentsDue={assignmentsDue}
+                  onAddClass={() => setClassModal({ id: uid(), name: "", color: CLASS_COLORS[data.classes.length % CLASS_COLORS.length], days: [], time: "", room: "" })}
+                  onOpenNote={(classId, dateKey) => setNoteModal({ classId, dateKey })}
+                  onOpenAssignment={(classId, assignment) => setAssignmentModal({ classId, assignment })}
+                />
+              )}
+              {page === "week" && (
+                <WeekPage
+                  weekStart={weekStart}
+                  setWeekStart={setWeekStart}
+                  classes={data.classes}
+                  classesById={classesById}
+                  notes={data.notes}
+                  assignments={data.assignments}
+                  onOpenNote={(classId, dateKey) => setNoteModal({ classId, dateKey })}
+                  onOpenAssignment={(classId, assignment) => setAssignmentModal({ classId, assignment })}
+                />
+              )}
+            </div>
+            <UpcomingPanel assignments={data.assignments} classesById={classesById} onOpen={(classId, assignment) => setAssignmentModal({ classId, assignment })} />
+          </div>
+        )}
+
+        {page === "classes" && (
+          <ClassesPage
+            classes={data.classes}
+            onAdd={() => setClassModal({ id: uid(), name: "", color: CLASS_COLORS[data.classes.length % CLASS_COLORS.length], days: [], time: "", room: "" })}
+            onOpen={(id) => {
+              setActiveClassId(id);
+              setClassTab("assignments");
+              setPage("classDetail");
+            }}
+          />
+        )}
+
+        {page === "classDetail" && activeClassId && classesById[activeClassId] && (
+          <ClassDetailPage
+            cls={classesById[activeClassId]}
+            tab={classTab}
+            setTab={setClassTab}
+            assignments={(data.assignments[activeClassId] || []).slice().sort((a, b) => (a.dueDate || "").localeCompare(b.dueDate || ""))}
+            notes={Object.entries(data.notes).filter(([k]) => k.startsWith(activeClassId + "__"))}
+            onEditClass={() => setClassModal(classesById[activeClassId])}
+            onDeleteClass={() => setConfirmDelete({ type: "class", id: activeClassId })}
+            onAddAssignment={() => setAssignmentModal({ classId: activeClassId, assignment: null })}
+            onOpenAssignment={(a) => setAssignmentModal({ classId: activeClassId, assignment: a })}
+            onOpenNote={(dateKey) => setNoteModal({ classId: activeClassId, dateKey })}
+          />
+        )}
+      </main>
+
+      {classModal && (
+        <ClassModal
+          initial={classModal}
+          onClose={() => setClassModal(null)}
+          onSave={saveClass}
+          onDelete={data.classes.some((c) => c.id === classModal.id) ? () => setConfirmDelete({ type: "class", id: classModal.id }) : null}
+        />
+      )}
+
+      {noteModal && (
+        <NoteModal
+          cls={classesById[noteModal.classId]}
+          dateKey={noteModal.dateKey}
+          existing={data.notes[`${noteModal.classId}__${noteModal.dateKey}`]}
+          onClose={() => setNoteModal(null)}
+          onSave={(note) => saveNote(noteModal.classId, noteModal.dateKey, note)}
+          onDelete={data.notes[`${noteModal.classId}__${noteModal.dateKey}`] ? () => deleteNote(noteModal.classId, noteModal.dateKey) : null}
+        />
+      )}
+
+      {assignmentModal && (
+        <AssignmentModal
+          cls={classesById[assignmentModal.classId]}
+          initial={assignmentModal.assignment}
+          onClose={() => setAssignmentModal(null)}
+          onSave={(a) => saveAssignment(assignmentModal.classId, a)}
+          onDelete={assignmentModal.assignment ? () => deleteAssignment(assignmentModal.classId, assignmentModal.assignment.id) : null}
+        />
+      )}
+
+      {confirmDelete && (
+        <ConfirmModal
+          message={confirmDelete.type === "class" ? "Delete this class? Its assignments and notes will be deleted too." : "Delete this?"}
+          onCancel={() => setConfirmDelete(null)}
+          onConfirm={() => deleteClass(confirmDelete.id)}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ---------- Calendar Page ---------- */
+function CalendarPage({ cursor, setCursor, classes, classesById, notes, assignmentsDue, onAddClass, onOpenNote, onOpenAssignment }) {
+  const weeks = monthMatrix(cursor.getFullYear(), cursor.getMonth());
+  const monthLabel = cursor.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const todayKey = toKey(new Date());
+
+  const classesOnDate = (date) => classes.filter((c) => c.days.includes(date.getDay()));
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-5">
+        <h1 className="font-display text-2xl font-semibold">{monthLabel}</h1>
+        <div className="flex items-center gap-2">
+          <button onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() - 1, 1))} className="w-8 h-8 rounded-md border flex items-center justify-center" style={{ borderColor: C.line }}>
+            <ChevronLeft size={16} />
+          </button>
+          <button onClick={() => setCursor(new Date())} className="text-sm font-medium px-3 h-8 rounded-md border" style={{ borderColor: C.line }}>
+            Today
+          </button>
+          <button onClick={() => setCursor(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1))} className="w-8 h-8 rounded-md border flex items-center justify-center" style={{ borderColor: C.line }}>
+            <ChevronRight size={16} />
+          </button>
+        </div>
+      </div>
+
+      {classes.length === 0 && (
+        <button onClick={onAddClass} className="w-full mb-4 rounded-lg border border-dashed py-3 text-sm font-medium flex items-center justify-center gap-2" style={{ borderColor: C.line, color: C.inkSoft }}>
+          <Plus size={15} /> Add your first class to get started
+        </button>
+      )}
+
+      <div className="rounded-xl overflow-hidden border" style={{ borderColor: C.line, background: C.surface }}>
+        <div className="grid grid-cols-7 border-b" style={{ borderColor: C.line }}>
+          {DAY_LABELS.map((d) => (
+            <div key={d} className="py-2 text-center text-xs font-semibold font-mono tracking-wide" style={{ color: C.inkSoft }}>
+              {d.toUpperCase()}
+            </div>
+          ))}
+        </div>
+        {weeks.map((row, wi) => (
+          <div key={wi} className="grid grid-cols-7" style={{ borderTop: wi === 0 ? "none" : `1px solid ${C.lineSoft}` }}>
+            {row.map((date, di) => {
+              const dk = toKey(date);
+              const inMonth = date.getMonth() === cursor.getMonth();
+              const dayClasses = classesOnDate(date);
+              const dueList = assignmentsDue(dk);
+              return (
+                <div
+                  key={di}
+                  className="min-h-[104px] p-1.5 flex flex-col gap-1"
+                  style={{ borderLeft: di === 0 ? "none" : `1px solid ${C.lineSoft}`, background: inMonth ? "transparent" : "#00000005" }}
+                >
+                  <div
+                    className="text-xs font-mono w-5 h-5 flex items-center justify-center rounded-full"
+                    style={{
+                      color: inMonth ? C.ink : "#B9B4A6",
+                      background: dk === todayKey ? C.warm : "transparent",
+                      color: dk === todayKey ? "#fff" : inMonth ? C.ink : "#B9B4A6",
+                    }}
+                  >
+                    {date.getDate()}
+                  </div>
+                  <div className="flex flex-col gap-0.5 overflow-y-auto max-h-[64px]">
+                    {dayClasses.map((c) => (
+                      <button
+                        key={c.id}
+                        onClick={() => onOpenNote(c.id, dk)}
+                        className="text-left text-[11px] leading-tight font-medium px-1.5 py-0.5 rounded truncate"
+                        style={{ background: c.color + "22", color: c.color }}
+                        title={`Open notes for ${c.name}`}
+                      >
+                        {c.name}
+                      </button>
+                    ))}
+                    {dueList.map((a) => (
+                      <button
+                        key={a.id}
+                        onClick={() => onOpenAssignment(a.classId, a)}
+                        className="text-left text-[11px] leading-tight px-1.5 py-0.5 rounded truncate flex items-center gap-1"
+                        style={{ background: C.warm + "1A", color: C.warm }}
+                        title={a.title}
+                      >
+                        <span className="w-1 h-1 rounded-full flex-shrink-0" style={{ background: C.warm }} />
+                        {a.title}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+
+      {classes.length > 0 && (
+        <button onClick={onAddClass} className="mt-4 text-sm font-medium flex items-center gap-1.5" style={{ color: C.primary }}>
+          <Plus size={15} /> Add another class
+        </button>
+      )}
+    </div>
+  );
+}
+
+/* ---------- Upcoming Panel ---------- */
+function UpcomingPanel({ assignments, classesById, onOpen }) {
+  const todayD = new Date();
+  todayD.setHours(0, 0, 0, 0);
+  const end = new Date(todayD);
+  end.setDate(end.getDate() + 7);
+
+  const items = [];
+  Object.entries(assignments).forEach(([classId, list]) => {
+    (list || []).forEach((a) => {
+      if (!a.dueDate) return;
+      const d = fromKey(a.dueDate);
+      if (d >= todayD && d <= end) items.push({ ...a, classId, _d: d });
+    });
+  });
+  items.sort((a, b) => a._d - b._d);
+
+  const dayLabel = (d) => {
+    const diff = Math.round((d - todayD) / 86400000);
+    if (diff === 0) return "Today";
+    if (diff === 1) return "Tomorrow";
+    return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  };
+
+  return (
+    <aside className="w-full lg:w-72 flex-shrink-0">
+      <div className="rounded-xl border p-4 lg:sticky lg:top-24" style={{ borderColor: C.line, background: C.surface }}>
+        <div className="flex items-center gap-1.5 mb-3">
+          <Clock3 size={15} style={{ color: C.warm }} />
+          <span className="font-display text-base font-semibold">Due this week</span>
+        </div>
+        {items.length === 0 && (
+          <div className="text-sm" style={{ color: C.inkSoft }}>
+            Nothing due in the next 7 days.
+          </div>
+        )}
+        <div className="flex flex-col gap-2">
+          {items.map((a) => {
+            const cls = classesById[a.classId];
+            const label = dayLabel(a._d);
+            return (
+              <button key={a.id} onClick={() => onOpen(a.classId, a)} className="text-left rounded-lg p-2.5 border" style={{ borderColor: C.lineSoft }}>
+                <div className="flex items-center gap-1.5 mb-0.5">
+                  <span className="w-1.5 h-1.5 rounded-full flex-shrink-0" style={{ background: cls?.color || C.primary }} />
+                  <span className="text-[11px] font-mono truncate" style={{ color: C.inkSoft }}>
+                    {cls?.name}
+                  </span>
+                </div>
+                <div className="text-sm font-medium truncate">{a.title}</div>
+                <div className="text-[11px] font-mono mt-0.5" style={{ color: label === "Today" ? C.warm : C.inkSoft }}>
+                  {label}
+                  {a.weight !== "" && a.weight != null ? ` · ${a.weight}%` : ""}
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+/* ---------- Week Page ---------- */
+function WeekPage({ weekStart, setWeekStart, classes, classesById, notes, assignments, onOpenNote, onOpenAssignment }) {
+  const dates = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(weekStart);
+    d.setDate(d.getDate() + i);
+    return d;
+  });
+  const todayKey = toKey(new Date());
+  const rangeLabel = `${dates[0].toLocaleDateString(undefined, { month: "short", day: "numeric" })} – ${dates[6].toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`;
+
+  const assignmentsDueOn = (dk) => {
+    const out = [];
+    Object.entries(assignments).forEach(([classId, list]) => (list || []).forEach((a) => { if (a.dueDate === dk) out.push({ ...a, classId }); }));
+    return out;
+  };
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-5">
+        <h1 className="font-display text-2xl font-semibold">{rangeLabel}</h1>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setWeekStart((d) => { const nd = new Date(d); nd.setDate(nd.getDate() - 7); return nd; })}
+            className="w-8 h-8 rounded-md border flex items-center justify-center"
+            style={{ borderColor: C.line }}
+          >
+            <ChevronLeft size={16} />
+          </button>
+          <button onClick={() => setWeekStart(startOfWeek(new Date()))} className="text-sm font-medium px-3 h-8 rounded-md border" style={{ borderColor: C.line }}>
+            This week
+          </button>
+          <button
+            onClick={() => setWeekStart((d) => { const nd = new Date(d); nd.setDate(nd.getDate() + 7); return nd; })}
+            className="w-8 h-8 rounded-md border flex items-center justify-center"
+            style={{ borderColor: C.line }}
+          >
+            <ChevronRight size={16} />
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3">
+        {dates.map((date) => {
+          const dk = toKey(date);
+          const dayClasses = classes.filter((c) => c.days.includes(date.getDay())).slice().sort((a, b) => (a.time || "").localeCompare(b.time || ""));
+          const due = assignmentsDueOn(dk);
+          const isToday = dk === todayKey;
+          return (
+            <div key={dk} className="rounded-xl border p-3 flex flex-col gap-2 min-h-[140px]" style={{ borderColor: isToday ? C.warm : C.line, background: C.surface }}>
+              <div>
+                <div className="text-xs font-mono font-semibold" style={{ color: isToday ? C.warm : C.inkSoft }}>
+                  {DAY_LABELS[date.getDay()].toUpperCase()}
+                </div>
+                <div className="font-display text-lg font-semibold">{date.getDate()}</div>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {dayClasses.length === 0 && due.length === 0 && (
+                  <div className="text-xs" style={{ color: C.inkSoft }}>
+                    —
+                  </div>
+                )}
+                {dayClasses.map((c) => {
+                  const note = notes[`${c.id}__${dk}`];
+                  return (
+                    <button key={c.id} onClick={() => onOpenNote(c.id, dk)} className="text-left rounded-lg p-2" style={{ background: c.color + "14" }}>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-sm font-medium truncate" style={{ color: c.color }}>
+                          {c.name}
+                        </span>
+                        {c.time && (
+                          <span className="text-[10px] font-mono flex-shrink-0" style={{ color: c.color }}>
+                            {c.time}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] mt-0.5 truncate" style={{ color: C.inkSoft }}>
+                        {note?.topic || "+ add note"}
+                      </div>
+                    </button>
+                  );
+                })}
+                {due.map((a) => {
+                  const cls = classesById[a.classId];
+                  return (
+                    <button key={a.id} onClick={() => onOpenAssignment(a.classId, a)} className="text-left rounded-lg p-2 border" style={{ borderColor: C.warm + "55", background: C.warm + "0D" }}>
+                      <div className="text-sm font-medium truncate" style={{ color: C.warm }}>
+                        {a.title}
+                      </div>
+                      <div className="text-[11px] mt-0.5 truncate" style={{ color: C.inkSoft }}>
+                        {cls?.name}
+                        {a.weight !== "" && a.weight != null ? ` · ${a.weight}%` : ""}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/* ---------- Classes Page ---------- */
+function ClassesPage({ classes, onAdd, onOpen }) {
+  return (
+    <div>
+      <h1 className="font-display text-2xl font-semibold mb-1">Your Classes</h1>
+      <p className="text-sm mb-5" style={{ color: C.inkSoft }}>
+        This planner is private to you — if you send this link to a friend, they fill in their own classes and it never touches yours.
+      </p>
+      <div className="grid sm:grid-cols-2 gap-3">
+        {classes.map((c) => (
+          <button key={c.id} onClick={() => onOpen(c.id)} className="text-left rounded-xl border overflow-hidden flex" style={{ borderColor: C.line, background: C.surface }}>
+            <div className="w-1.5" style={{ background: c.color }} />
+            <div className="p-4 flex-1">
+              <div className="font-display text-lg font-semibold">{c.name || "Untitled class"}</div>
+              <div className="text-sm mt-1 font-mono" style={{ color: C.inkSoft }}>
+                {c.days.map((d) => DAY_LETTERS[d]).join(" ") || "No days set"} {c.time ? `· ${c.time}` : ""}
+              </div>
+              {c.room && (
+                <div className="text-xs mt-1" style={{ color: C.inkSoft }}>
+                  {c.room}
+                </div>
+              )}
+            </div>
+          </button>
+        ))}
+        <button onClick={onAdd} className="rounded-xl border border-dashed flex items-center justify-center gap-2 py-8 text-sm font-medium" style={{ borderColor: C.line, color: C.inkSoft }}>
+          <Plus size={15} /> Add class
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/* ---------- Class Detail Page ---------- */
+function ClassDetailPage({ cls, tab, setTab, assignments, notes, onEditClass, onDeleteClass, onAddAssignment, onOpenAssignment, onOpenNote }) {
+  return (
+    <div>
+      <div className="flex items-start justify-between mb-2">
+        <div className="flex items-center gap-3">
+          <div className="w-3 h-10 rounded-full" style={{ background: cls.color }} />
+          <div>
+            <h1 className="font-display text-2xl font-semibold">{cls.name}</h1>
+            <div className="text-sm font-mono" style={{ color: C.inkSoft }}>
+              {cls.days.map((d) => DAY_LABELS[d]).join(", ") || "No days set"} {cls.time ? `· ${cls.time}` : ""} {cls.room ? `· ${cls.room}` : ""}
+            </div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button onClick={onEditClass} className="w-8 h-8 rounded-md border flex items-center justify-center" style={{ borderColor: C.line }}>
+            <Pencil size={14} />
+          </button>
+          <button onClick={onDeleteClass} className="w-8 h-8 rounded-md border flex items-center justify-center" style={{ borderColor: C.line, color: C.warm }}>
+            <Trash2 size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex gap-1 mt-5 mb-4 rounded-lg p-1 w-fit" style={{ background: "#00000008" }}>
+        <button onClick={() => setTab("assignments")} className="px-3 py-1.5 rounded-md text-sm font-medium" style={{ background: tab === "assignments" ? C.surface : "transparent" }}>
+          Assignments
+        </button>
+        <button onClick={() => setTab("notes")} className="px-3 py-1.5 rounded-md text-sm font-medium" style={{ background: tab === "notes" ? C.surface : "transparent" }}>
+          Notes
+        </button>
+      </div>
+
+      {tab === "assignments" && (
+        <div>
+          <button onClick={onAddAssignment} className="mb-3 text-sm font-medium flex items-center gap-1.5 px-3 py-1.5 rounded-md text-white" style={{ background: cls.color }}>
+            <Plus size={15} /> Add assignment
+          </button>
+          {assignments.length === 0 && <div className="text-sm py-6 text-center" style={{ color: C.inkSoft }}>No assignments yet.</div>}
+          <div className="flex flex-col gap-2">
+            {assignments.map((a) => (
+              <button key={a.id} onClick={() => onOpenAssignment(a)} className="text-left rounded-lg border p-3" style={{ borderColor: C.line, background: C.surface }}>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-medium">{a.title}</div>
+                  {a.dueDate && (
+                    <div className="text-xs font-mono flex-shrink-0" style={{ color: C.inkSoft }}>
+                      Due {fmtShort(fromKey(a.dueDate))}
+                    </div>
+                  )}
+                </div>
+                {a.description && (
+                  <div className="text-sm mt-1 line-clamp-2" style={{ color: C.inkSoft }}>
+                    {a.description}
+                  </div>
+                )}
+                <div className="flex items-center gap-2 mt-2">
+                  <span className="text-[11px] font-medium px-2 py-0.5 rounded-full" style={{ background: cls.color + "1A", color: cls.color }}>
+                    {a.category}
+                  </span>
+                  {a.weight != null && a.weight !== "" && (
+                    <div className="flex items-center gap-1.5 flex-1 max-w-[140px]">
+                      <div className="h-1.5 flex-1 rounded-full overflow-hidden" style={{ background: C.lineSoft }}>
+                        <div className="h-full rounded-full" style={{ width: `${Math.min(100, a.weight)}%`, background: cls.color }} />
+                      </div>
+                      <span className="text-[11px] font-mono" style={{ color: C.inkSoft }}>
+                        {a.weight}%
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "notes" && (
+        <div className="flex flex-col gap-2">
+          {notes.length === 0 && <div className="text-sm py-6 text-center" style={{ color: C.inkSoft }}>No notes yet. Click a class on the calendar to add one.</div>}
+          {notes
+            .sort((a, b) => b[0].localeCompare(a[0]))
+            .map(([key, note]) => {
+              const dateKey = key.split("__")[1];
+              return (
+                <button key={key} onClick={() => onOpenNote(dateKey)} className="text-left rounded-lg border p-3" style={{ borderColor: C.line, background: C.surface }}>
+                  <div className="flex items-center justify-between">
+                    <div className="font-medium">{note.topic || "Untitled topic"}</div>
+                    <div className="text-xs font-mono flex-shrink-0" style={{ color: C.inkSoft }}>
+                      {fmtShort(fromKey(dateKey))}
+                    </div>
+                  </div>
+                  {note.text && (
+                    <div className="text-sm mt-1 line-clamp-2" style={{ color: C.inkSoft }}>
+                      {note.text}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- shared modal shell ---------- */
+function ModalShell({ children, onClose, width = "max-w-md" }) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4" style={{ background: "#00000055" }} onClick={onClose}>
+      <div className={`w-full ${width} rounded-xl shadow-xl max-h-[90vh] overflow-y-auto`} style={{ background: C.surface }} onClick={(e) => e.stopPropagation()}>
+        {children}
+      </div>
+    </div>
+  );
+}
+function ModalHeader({ title, sub, color, onClose }) {
+  return (
+    <div className="flex items-start justify-between px-5 pt-5 pb-3 sticky top-0" style={{ background: C.surface }}>
+      <div>
+        {color && <div className="w-8 h-1.5 rounded-full mb-2" style={{ background: color }} />}
+        <div className="font-display text-lg font-semibold">{title}</div>
+        {sub && (
+          <div className="text-xs font-mono mt-0.5" style={{ color: C.inkSoft }}>
+            {sub}
+          </div>
+        )}
+      </div>
+      <button onClick={onClose} className="w-7 h-7 rounded-md flex items-center justify-center flex-shrink-0" style={{ color: C.inkSoft }}>
+        <X size={16} />
+      </button>
+    </div>
+  );
+}
+function Field({ label, children }) {
+  return (
+    <label className="block mb-3.5">
+      <div className="text-xs font-semibold mb-1.5" style={{ color: C.inkSoft }}>
+        {label}
+      </div>
+      {children}
+    </label>
+  );
+}
+const inputStyle = { borderColor: C.line, background: C.paper + "80" };
+
+/* ---------- Note Modal ---------- */
+function NoteModal({ cls, dateKey, existing, onClose, onSave, onDelete }) {
+  const [topic, setTopic] = useState(existing?.topic || "");
+  const [text, setText] = useState(existing?.text || "");
+  return (
+    <ModalShell onClose={onClose}>
+      <ModalHeader title={cls ? cls.name : "Class notes"} sub={fmtLong(fromKey(dateKey))} color={cls?.color} onClose={onClose} />
+      <div className="px-5 pb-5">
+        <Field label="Topic discussed">
+          <input value={topic} onChange={(e) => setTopic(e.target.value)} placeholder="e.g. Cell division & mitosis" className="w-full rounded-md border px-3 py-2 text-sm" style={inputStyle} />
+        </Field>
+        <Field label="Notes">
+          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={8} placeholder="Write what you covered, key points, questions..." className="w-full rounded-md border px-3 py-2 text-sm resize-none" style={inputStyle} />
+        </Field>
+        <div className="flex items-center justify-between mt-2">
+          {onDelete ? (
+            <button onClick={onDelete} className="text-sm font-medium flex items-center gap-1" style={{ color: C.warm }}>
+              <Trash2 size={14} /> Delete
+            </button>
+          ) : (
+            <span />
+          )}
+          <button onClick={() => onSave({ topic, text })} className="text-sm font-medium px-4 py-2 rounded-md text-white" style={{ background: cls?.color || C.primary }}>
+            Save note
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+/* ---------- Class Modal ---------- */
+function ClassModal({ initial, onClose, onSave, onDelete }) {
+  const [name, setName] = useState(initial.name);
+  const [color, setColor] = useState(initial.color);
+  const [days, setDays] = useState(initial.days);
+  const [time, setTime] = useState(initial.time);
+  const [room, setRoom] = useState(initial.room);
+  const toggleDay = (d) => setDays((cur) => (cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d].sort()));
+  return (
+    <ModalShell onClose={onClose}>
+      <ModalHeader title={initial.name ? "Edit class" : "New class"} onClose={onClose} />
+      <div className="px-5 pb-5">
+        <Field label="Class name">
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. AP Biology" className="w-full rounded-md border px-3 py-2 text-sm" style={inputStyle} autoFocus />
+        </Field>
+        <Field label="Color">
+          <div className="flex gap-2">
+            {CLASS_COLORS.map((c) => (
+              <button key={c} onClick={() => setColor(c)} className="w-7 h-7 rounded-full" style={{ background: c, boxShadow: color === c ? `0 0 0 2px ${C.surface}, 0 0 0 4px ${c}` : "none" }} />
+            ))}
+          </div>
+        </Field>
+        <Field label="Meets on">
+          <div className="flex gap-1.5">
+            {DAY_LABELS.map((d, i) => (
+              <button
+                key={d}
+                onClick={() => toggleDay(i)}
+                className="w-9 h-9 rounded-full text-xs font-semibold font-mono"
+                style={{ background: days.includes(i) ? color : "transparent", color: days.includes(i) ? "#fff" : C.ink, border: `1px solid ${days.includes(i) ? color : C.line}` }}
+              >
+                {DAY_LETTERS[i]}
+              </button>
+            ))}
+          </div>
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Start time">
+            <input type="time" value={time} onChange={(e) => setTime(e.target.value)} className="w-full rounded-md border px-3 py-2 text-sm font-mono" style={inputStyle} />
+          </Field>
+          <Field label="Room (optional)">
+            <input value={room} onChange={(e) => setRoom(e.target.value)} placeholder="e.g. Rm 214" className="w-full rounded-md border px-3 py-2 text-sm" style={inputStyle} />
+          </Field>
+        </div>
+        <div className="flex items-center justify-between mt-2">
+          {onDelete ? (
+            <button onClick={onDelete} className="text-sm font-medium flex items-center gap-1" style={{ color: C.warm }}>
+              <Trash2 size={14} /> Delete
+            </button>
+          ) : (
+            <span />
+          )}
+          <button
+            disabled={!name.trim()}
+            onClick={() => onSave({ id: initial.id, name: name.trim(), color, days, time, room })}
+            className="text-sm font-medium px-4 py-2 rounded-md text-white disabled:opacity-40"
+            style={{ background: color }}
+          >
+            Save class
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+/* ---------- Assignment Modal ---------- */
+function AssignmentModal({ cls, initial, onClose, onSave, onDelete }) {
+  const [title, setTitle] = useState(initial?.title || "");
+  const [description, setDescription] = useState(initial?.description || "");
+  const [dueDate, setDueDate] = useState(initial?.dueDate || "");
+  const [category, setCategory] = useState(initial?.category || CATEGORIES[0]);
+  const [weight, setWeight] = useState(initial?.weight ?? "");
+  return (
+    <ModalShell onClose={onClose}>
+      <ModalHeader title={initial ? "Edit assignment" : "New assignment"} sub={cls?.name} color={cls?.color} onClose={onClose} />
+      <div className="px-5 pb-5">
+        <Field label="Title">
+          <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Unit 3 Problem Set" className="w-full rounded-md border px-3 py-2 text-sm" style={inputStyle} autoFocus />
+        </Field>
+        <Field label="Description">
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} placeholder="What's involved, instructions, links..." className="w-full rounded-md border px-3 py-2 text-sm resize-none" style={inputStyle} />
+        </Field>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Due date">
+            <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full rounded-md border px-3 py-2 text-sm font-mono" style={inputStyle} />
+          </Field>
+          <Field label="% of grade">
+            <input type="number" min="0" max="100" value={weight} onChange={(e) => setWeight(e.target.value)} placeholder="e.g. 15" className="w-full rounded-md border px-3 py-2 text-sm font-mono" style={inputStyle} />
+          </Field>
+        </div>
+        <Field label="Category (what part of your grade)">
+          <select value={category} onChange={(e) => setCategory(e.target.value)} className="w-full rounded-md border px-3 py-2 text-sm" style={inputStyle}>
+            {CATEGORIES.map((c) => (
+              <option key={c} value={c}>
+                {c}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <div className="flex items-center justify-between mt-2">
+          {onDelete ? (
+            <button onClick={onDelete} className="text-sm font-medium flex items-center gap-1" style={{ color: C.warm }}>
+              <Trash2 size={14} /> Delete
+            </button>
+          ) : (
+            <span />
+          )}
+          <button
+            disabled={!title.trim()}
+            onClick={() =>
+              onSave({
+                id: initial?.id || uid(),
+                title: title.trim(),
+                description: description.trim(),
+                dueDate,
+                category,
+                weight: weight === "" ? "" : Number(weight),
+              })
+            }
+            className="text-sm font-medium px-4 py-2 rounded-md text-white disabled:opacity-40"
+            style={{ background: cls?.color || C.primary }}
+          >
+            Save assignment
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+/* ---------- Confirm Modal ---------- */
+function ConfirmModal({ message, onCancel, onConfirm }) {
+  return (
+    <ModalShell onClose={onCancel} width="max-w-sm">
+      <div className="p-5">
+        <div className="text-sm">{message}</div>
+        <div className="flex justify-end gap-2 mt-5">
+          <button onClick={onCancel} className="text-sm font-medium px-3 py-1.5 rounded-md border" style={{ borderColor: C.line }}>
+            Cancel
+          </button>
+          <button onClick={onConfirm} className="text-sm font-medium px-3 py-1.5 rounded-md text-white" style={{ background: C.warm }}>
+            Delete
+          </button>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>
